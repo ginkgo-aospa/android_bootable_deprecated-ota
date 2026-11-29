@@ -65,7 +65,6 @@
 #include "otautil/error_code.h"
 #include "otautil/print_sha1.h"
 #include "otautil/sysutil.h"
-#include "otautil/ziputil.h"
 
 #ifndef __ANDROID__
 #include <cutils/memory.h>  // for strlcpy
@@ -122,6 +121,76 @@ Value* UIPrintFn(const char* name, State* state, const std::vector<std::unique_p
   std::string buffer = android::base::Join(args, "");
   state->updater->UiPrint(buffer);
   return StringValue(buffer);
+}
+
+static bool ExtractPackageRecursive(ZipArchiveHandle zip, const std::string& zip_path,
+                                    const std::string& dest_path,
+                                    const struct utimbuf* timestamp,
+                                    struct selabel_handle* sehnd) {
+  std::string prefix = zip_path;
+  if (!prefix.empty() && prefix.back() != '/') {
+    prefix.push_back('/');
+  }
+
+  void* cookie = nullptr;
+  int32_t ret = StartIteration(zip, &cookie, prefix, "");
+  if (ret != 0) {
+    LOG(ERROR) << "Failed to iterate over entries in package: " << ErrorCodeString(ret);
+    return false;
+  }
+  std::unique_ptr<void, decltype(&EndIteration)> cookie_guard(cookie, &EndIteration);
+
+  std::string entry_name;
+  ZipEntry64 entry;
+  while ((ret = Next(cookie, &entry, &entry_name)) == 0) {
+    if (entry_name.empty() || entry_name.back() == '/') {
+      continue;
+    }
+
+    std::string target = dest_path + "/" + entry_name.substr(prefix.size());
+    if (mkdir_recursively(target, 0755, true, sehnd) != 0) {
+      PLOG(ERROR) << "Failed to create parent directories for " << target;
+      return false;
+    }
+
+    char* secontext = nullptr;
+    if (sehnd != nullptr) {
+      selabel_lookup(sehnd, &secontext, target.c_str(), 0755);
+      setfscreatecon(secontext);
+    }
+
+    android::base::unique_fd fd(TEMP_FAILURE_RETRY(
+        open(target.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0755)));
+    if (secontext != nullptr) {
+      freecon(secontext);
+      setfscreatecon(nullptr);
+    }
+    if (fd == -1) {
+      PLOG(ERROR) << "Failed to open " << target << " for write";
+      return false;
+    }
+
+    int32_t extract_ret = ExtractEntryToFile(zip, &entry, fd);
+    if (extract_ret != 0) {
+      LOG(ERROR) << "Failed to extract " << entry_name << " to " << target << ": "
+                 << ErrorCodeString(extract_ret);
+      return false;
+    }
+    if (fsync(fd) == -1 || close(fd.release()) != 0) {
+      PLOG(ERROR) << "Failed to flush/close " << target;
+      return false;
+    }
+    if (timestamp != nullptr && utime(target.c_str(), timestamp) != 0) {
+      PLOG(ERROR) << "Failed to set timestamp on " << target;
+      return false;
+    }
+  }
+
+  if (ret != -1) {
+    LOG(ERROR) << "Error iterating zip entries: " << ErrorCodeString(ret);
+    return false;
+  }
+  return true;
 }
 
 // package_extract_dir(package_dir, dest_dir)
@@ -578,6 +647,13 @@ Value* RenameFn(const char* name, State* state, const std::vector<std::unique_pt
   }
 
   return StringValue(dst_name);
+}
+
+static int dirUnlinkHierarchy(const char* path) {
+  auto unlink_cb = [](const char* fpath, const struct stat*, int, struct FTW*) -> int {
+    return remove(fpath);
+  };
+  return nftw(path, unlink_cb, 64, FTW_DEPTH | FTW_PHYS);
 }
 
 // delete([filename, ...])
